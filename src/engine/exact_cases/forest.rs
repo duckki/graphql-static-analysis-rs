@@ -374,17 +374,23 @@ impl<A: Algebra> Engine<'_, '_, A> {
         let Some(child_parent_type) = child_parent_types.next() else {
             return self.algebra.empty();
         };
-        let mut summary = self.summarize_complete_scope(
-            child_parent_type,
-            &child_inherited_boolean_condition,
-            group.child_selection_sets(),
-        );
-        for child_parent_type in child_parent_types {
-            let left = self.summarize_complete_scope(
-                child_parent_type,
+        let summarize = |child_parent_type: Name| {
+            self.complete_child_scopes.get_or_insert_with(
+                &child_parent_type,
                 &child_inherited_boolean_condition,
                 group.child_selection_sets(),
-            );
+                || {
+                    self.summarize_complete_scope(
+                        child_parent_type.clone(),
+                        &child_inherited_boolean_condition,
+                        group.child_selection_sets(),
+                    )
+                },
+            )
+        };
+        let mut summary = summarize(child_parent_type);
+        for child_parent_type in child_parent_types {
+            let left = summarize(child_parent_type);
             summary = self.algebra.join(left, summary);
         }
         summary

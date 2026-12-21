@@ -13,6 +13,7 @@ use super::possible_types::possible_type_regions;
 use super::possible_types::PossibleTypeRegion;
 use super::possible_types::PossibleTypeSet;
 use super::possible_types::PossibleTypesMap;
+use super::scope_cache::ScopeCache;
 use super::variables::BooleanValue;
 use super::variables::VariableEnvironment;
 use super::Algebra;
@@ -39,6 +40,7 @@ pub(super) fn summarize<A: Algebra>(
         algebra,
         variables,
         possible_types,
+        child_scopes: ScopeCache::default(),
     }
     .summarize_scope(
         operation.selection_set.ty.clone(),
@@ -47,12 +49,13 @@ pub(super) fn summarize<A: Algebra>(
     )
 }
 
-struct Engine<'a, 'possible_types, A> {
+struct Engine<'a, 'possible_types, A: Algebra> {
     schema: &'a Schema,
     document: &'a ExecutableDocument,
     algebra: &'a A,
     variables: VariableEnvironment<'a>,
     possible_types: &'possible_types PossibleTypesMap,
+    child_scopes: ScopeCache<A::Summary>,
 }
 
 struct TypeBranchSummary<S> {
@@ -200,15 +203,23 @@ impl<A: Algebra> Engine<'_, '_, A> {
         }
 
         let child_parent_types = group.child_parent_types(self.schema);
+        let child_inherited_boolean_condition = group.child_inherited_boolean_condition();
 
         child_parent_types
             .into_iter()
             .rev()
             .fold(None, |summary, child_parent_type| {
-                let child = self.summarize_scope(
-                    child_parent_type,
-                    group.child_inherited_boolean_condition(),
+                let child = self.child_scopes.get_or_insert_with(
+                    &child_parent_type,
+                    &child_inherited_boolean_condition,
                     group.child_selection_sets(),
+                    || {
+                        self.summarize_scope(
+                            child_parent_type.clone(),
+                            child_inherited_boolean_condition.clone(),
+                            group.child_selection_sets(),
+                        )
+                    },
                 );
                 self.join_optional(Some(child), summary)
             })

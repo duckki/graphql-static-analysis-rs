@@ -17,6 +17,7 @@ mod condition_tree;
 mod exact_cases;
 mod field_group;
 mod possible_types;
+mod scope_cache;
 mod syntactic;
 mod variables;
 
@@ -77,6 +78,10 @@ pub struct CollectedFieldGroup {
 /// Condition handling, field collection, child traversal, and variable resolution
 /// belong to the engine. An algebra supplies only the local field calculation,
 /// simultaneous composition, and alternative join.
+///
+/// The engine stores the summary of a child selection set that it reaches repeatedly
+/// in one analysis and clones it afterwards, so the number of calls is not part of
+/// the contract.
 ///
 /// Sound upper-bound analyses should make `combine` an associative and commutative
 /// operation with `empty` as its identity and least value. `join(left, right)` must

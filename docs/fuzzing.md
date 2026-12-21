@@ -301,6 +301,15 @@ sentinel detected its intentional mismatch, and a fresh 4,748-input coverage rep
 passed with 91.86% regions, 96.69% functions, and 93.88% lines. These bounded checks
 exercise the new executable Lean multiplier; they are not a proof of Rust equivalence.
 
+The [scope summary cache](engine-architecture.md#reuse-of-scope-summaries) returns a
+stored summary where a traversal would build the same term again. With it, the
+exhaustive, generated and schedule comparisons above were rerun on 2026-12-19 against
+the same pinned model and agree (15,840 standard cases, 5,000 generated profiles with
+seed `20260914`, and 2,979 schedules). The mutation sentinel detected its intentional
+mismatch, and a fresh 4,748-input coverage replay passed with 91.82% regions, 96.41%
+functions, and 94.00% lines. The differential lane has no named fragments, so the
+engine tests cover the reuse across fragment spreads.
+
 ## Repository hygiene
 
 Keep small, named, semantically distinct seeds under `fuzz/corpus/`. Oracle binaries,

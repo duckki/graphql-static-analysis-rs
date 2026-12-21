@@ -840,3 +840,301 @@ fn indexed_possible_types_support_large_schemas_and_preserve_order() {
         ["T0"]
     );
 }
+
+/// Counts `Algebra::field` calls, which measure the traversal's work.
+#[derive(Default)]
+struct FieldCalls(std::cell::Cell<usize>);
+
+impl Algebra for FieldCalls {
+    type Summary = ();
+
+    fn empty(&self) -> Self::Summary {}
+
+    fn field(&self, _group: &CollectedFieldGroup, _child_summary: Self::Summary) -> Self::Summary {
+        self.0.set(self.0.get() + 1);
+    }
+
+    fn combine(&self, _left: Self::Summary, _right: Self::Summary) -> Self::Summary {}
+
+    fn join(&self, _left: Self::Summary, _right: Self::Summary) -> Self::Summary {}
+}
+
+fn field_calls(schema: &str, query: &str, mode: AnalysisMode, supplied: bool) -> usize {
+    let schema = Schema::parse_and_validate(schema, "schema.graphql").unwrap();
+    let document = ExecutableDocument::parse_and_validate(&schema, query, "query.graphql").unwrap();
+    let operation = document.operations.get(None).unwrap();
+    let values = JsonMap::new();
+    let analyzer = Analyzer::new(&schema);
+    let mut analysis = analyzer.operation(&document, operation).mode(mode);
+    if supplied {
+        analysis = analysis.variable_values(valid(&values));
+    }
+    let calls = FieldCalls::default();
+    analysis.analyze(&calls).unwrap();
+    calls.0.get()
+}
+
+#[test]
+fn a_fragment_spread_under_many_aliases_is_reused() {
+    const COUNT: usize = 64;
+    let aliases: String = (0..COUNT)
+        .map(|index| format!(" a{index}: book {{ ...F }}"))
+        .collect();
+    let fields: String = (0..COUNT)
+        .map(|index| format!(" f{index}: value"))
+        .collect();
+    let query = format!("{{ {aliases} }} fragment F on Book {{ {fields} }}");
+
+    for (mode, supplied) in [
+        (AnalysisMode::ExactCase, true),
+        (AnalysisMode::ExactCase, false),
+        (AnalysisMode::Syntactic, true),
+        (AnalysisMode::Syntactic, false),
+    ] {
+        let calls = field_calls(
+            "type Query { book: Book } type Book { value: Int }",
+            &query,
+            mode,
+            supplied,
+        );
+
+        // One call for each alias. The fragment's fields are summarized on the first
+        // two visits, and the stored summary serves the other aliases.
+        assert_eq!(calls, 3 * COUNT, "{mode:?}, variables supplied: {supplied}");
+    }
+}
+
+#[test]
+fn each_boolean_case_reuses_a_fragment_spread() {
+    const COUNT: usize = 16;
+    let aliases: String = (0..COUNT)
+        .map(|index| format!(" a{index}: book {{ ...F }}"))
+        .collect();
+    let fields: String = (0..COUNT)
+        .map(|index| format!(" f{index}: value"))
+        .collect();
+    let query = format!(
+        "query($shown: Boolean!) {{ shown: value @include(if: $shown) {aliases} }}
+         fragment F on Book {{ {fields} }}"
+    );
+
+    let calls = field_calls(
+        "type Query { book: Book value: Int } type Book { value: Int }",
+        &query,
+        AnalysisMode::ExactCase,
+        false,
+    );
+
+    // Each of the two cases summarizes the fragment's fields twice and calls once for
+    // each alias. The case that includes `shown` adds one call.
+    assert_eq!(calls, 2 * 3 * COUNT + 1);
+}
+
+#[test]
+fn supplied_exact_cases_reuse_a_child_scope_across_type_regions() {
+    const DEPTH: usize = 16;
+    fn nested(depth: usize) -> String {
+        if depth == 0 {
+            return "value".to_owned();
+        }
+        format!("next {{ {} }} ... on A {{ a: value }}", nested(depth - 1))
+    }
+
+    let calls = field_calls(
+        r#"
+        type Query { node: Node }
+        interface Node { next: Node value: Int }
+        type A implements Node { next: Node value: Int }
+        type B implements Node { next: Node value: Int }
+        "#,
+        &format!("{{ node {{ {} }} }}", nested(DEPTH)),
+        AnalysisMode::ExactCase,
+        true,
+    );
+
+    // Every level splits into the regions A and B, and both keep `next`. A level
+    // costs `next` once for each region and `a` once. The outermost level is
+    // summarized once and every scope below it twice, before its summary is stored.
+    assert_eq!(calls, 6 * DEPTH);
+}
+
+#[test]
+fn a_stored_summary_serves_only_the_same_selections_and_boolean_context() {
+    let schema = Schema::parse_and_validate(
+        "type Query { parent: Parent } type Parent { child: Int }",
+        "schema.graphql",
+    )
+    .unwrap();
+    // `first` and `second` store the summary of `{ ...F }`, and `third` reuses it. The
+    // fields after them differ from that scope in one input each.
+    let document = ExecutableDocument::parse_and_validate(
+        &schema,
+        r#"
+        query Example($x: Boolean!) {
+          first: parent { ...F }
+          second: parent { ...F }
+          third: parent { ...F }
+          shown: parent @include(if: $x) { ...F }
+          guarded: parent { ...F @skip(if: $x) }
+          wider: parent { ...F other: child }
+        }
+        fragment F on Parent { child }
+        "#,
+        "query.graphql",
+    )
+    .unwrap();
+    let operation = document.operations.get(Some("Example")).unwrap();
+    let analyzer = Analyzer::new(&schema);
+    let trace = |mode| {
+        let literals = |condition: &[(String, bool)]| {
+            condition
+                .iter()
+                .map(|(name, value)| format!("{name}={value}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        analyzer
+            .operation(&document, operation)
+            .mode(mode)
+            .analyze(&ContextTrace)
+            .unwrap()
+            .iter()
+            .map(|entry| {
+                format!(
+                    "{} inherited[{}] local[{}]",
+                    entry.response_name,
+                    literals(&entry.inherited),
+                    literals(&entry.local)
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+
+    // `ContextTrace` joins by appending, so the case `x = false` comes first.
+    assert_eq!(
+        trace(AnalysisMode::ExactCase),
+        [
+            "first inherited[x=false] local[]",
+            "child inherited[x=false] local[]",
+            "second inherited[x=false] local[]",
+            "child inherited[x=false] local[]",
+            "third inherited[x=false] local[]",
+            "child inherited[x=false] local[]",
+            "guarded inherited[x=false] local[]",
+            "child inherited[x=false] local[]",
+            "wider inherited[x=false] local[]",
+            "child inherited[x=false] local[]",
+            "other inherited[x=false] local[]",
+            "first inherited[x=true] local[]",
+            "child inherited[x=true] local[]",
+            "second inherited[x=true] local[]",
+            "child inherited[x=true] local[]",
+            "third inherited[x=true] local[]",
+            "child inherited[x=true] local[]",
+            "guarded inherited[x=true] local[]",
+            "wider inherited[x=true] local[]",
+            "child inherited[x=true] local[]",
+            "other inherited[x=true] local[]",
+            "shown inherited[x=true] local[]",
+            "child inherited[x=true] local[]",
+        ]
+    );
+    assert_eq!(
+        trace(AnalysisMode::Syntactic),
+        [
+            "first inherited[] local[]",
+            "child inherited[] local[]",
+            "second inherited[] local[]",
+            "child inherited[] local[]",
+            "third inherited[] local[]",
+            "child inherited[] local[]",
+            "guarded inherited[] local[]",
+            "child inherited[] local[x=false]",
+            "wider inherited[] local[]",
+            "child inherited[] local[]",
+            "other inherited[] local[]",
+            "shown inherited[] local[x=true]",
+            "child inherited[x=true] local[]",
+        ]
+    );
+}
+
+#[test]
+fn a_stored_summary_serves_only_the_same_parent_type() {
+    struct TypeTrace;
+
+    impl Algebra for TypeTrace {
+        type Summary = Vec<String>;
+
+        fn empty(&self) -> Self::Summary {
+            Vec::new()
+        }
+
+        fn field(
+            &self,
+            group: &CollectedFieldGroup,
+            child_summary: Self::Summary,
+        ) -> Self::Summary {
+            let possible_types = group
+                .possible_types
+                .iter()
+                .map(Name::as_str)
+                .collect::<Vec<_>>()
+                .join("|");
+            let mut summary = vec![format!("{}@{possible_types}", group.response_name())];
+            summary.extend(child_summary);
+            summary
+        }
+
+        fn combine(&self, mut left: Self::Summary, right: Self::Summary) -> Self::Summary {
+            left.extend(right);
+            left
+        }
+
+        fn join(&self, mut left: Self::Summary, right: Self::Summary) -> Self::Summary {
+            left.extend(right);
+            left
+        }
+    }
+
+    let schema = Schema::parse_and_validate(
+        r#"
+        type Query { a: A b: B }
+        interface Node { value: Int }
+        type A implements Node { value: Int }
+        type B implements Node { value: Int }
+        "#,
+        "schema.graphql",
+    )
+    .unwrap();
+    let document = ExecutableDocument::parse_and_validate(
+        &schema,
+        "{ a { ...F } a2: a { ...F } b { ...F } b2: b { ...F } } fragment F on Node { value }",
+        "query.graphql",
+    )
+    .unwrap();
+    let operation = document.operations.get(None).unwrap();
+    let values = JsonMap::new();
+    let analyzer = Analyzer::new(&schema);
+
+    for (mode, supplied) in [
+        (AnalysisMode::ExactCase, true),
+        (AnalysisMode::ExactCase, false),
+        (AnalysisMode::Syntactic, true),
+        (AnalysisMode::Syntactic, false),
+    ] {
+        let mut analysis = analyzer.operation(&document, operation).mode(mode);
+        if supplied {
+            analysis = analysis.variable_values(valid(&values));
+        }
+
+        assert_eq!(
+            analysis.analyze(&TypeTrace).unwrap(),
+            [
+                "a@Query", "value@A", "a2@Query", "value@A", "b@Query", "value@B", "b2@Query",
+                "value@B"
+            ],
+            "{mode:?}, variables supplied: {supplied}"
+        );
+    }
+}

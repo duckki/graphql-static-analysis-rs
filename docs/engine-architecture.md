@@ -11,6 +11,7 @@ src/engine/
 ├── possible_types.rs       indexed sets, regions, partitions, and schema indexes
 ├── variables.rs            immutable supplied values and operation defaults
 ├── condition_tree.rs       selection extraction and condition canonicalization
+├── scope_cache.rs          reuse of selection-set summaries within one analysis
 ├── syntactic.rs            Syntactic traversal
 ├── tests.rs                existing engine behavior and API regressions
 └── exact_cases/
@@ -47,6 +48,43 @@ ordered child-output discovery, and inherited Boolean normalization across the
 evaluators. Output discovery retains the existing loop over every runtime parent and
 field occurrence, followed by ordered deduplication. It is a mechanical extraction;
 representative-only lookup and caching belong to a separate performance change.
+
+## Reuse of scope summaries
+
+A child scope is the selection-set boundary below one field group: a parent type, an
+inherited Boolean condition and the group's merged child selections. The traversals
+reach the same child scope more than once. ExactCase summarizes a field's children
+again in every type region that keeps the field, and both modes expand a named
+fragment again at every spread. Each visit used to repeat the whole subtree. The work
+grew with the square of the operation size for a fragment spread under many aliases,
+and exponentially with depth for nested type splits.
+
+[`scope_cache.rs`](../src/engine/scope_cache.rs) removes the repeats within one
+`analyze` call. The three `summarize_children` functions ask it before they recurse.
+Its key holds each input of the scope function: the parent type, the inherited
+condition and the child selections in order. A field or an inline fragment is
+identified by its node address in the borrowed document, and a fragment spread by its
+fragment name and directives. In the symbolic cursor the inherited condition holds
+every Boolean value the case has assigned, so the key needs no other record of the
+case.
+
+The first visit to a scope records only the key. The second visit stores the summary,
+and later visits clone it. An operation that never repeats a scope therefore pays for
+keys and for no clones, and a scope that repeats is summarized twice. The stored value
+is the term the traversal would build again, so the order of `field`, `combine` and
+`join` in a result does not change. `Algebra::field` runs fewer times.
+
+Without supplied variables, the cursor splits into two cases at each Boolean
+variable. The scopes first reached inside a case are forgotten when the case returns.
+The other case cannot use them, and keeping them would hold the keys of every case
+until the analysis ends. A later scope that assigns the same values again summarizes
+them again.
+
+Two shapes are not covered. Selection sets that share a fragment but differ in a
+sibling selection have different keys, because fields merge by response name across
+the whole set. Without supplied variables, ExactCase maps each parent field transfer
+over every structural child alternative, as the Lean cursor does, so nested type
+splits still cost exponential work in depth there.
 
 ## Checks and measurement tools
 
