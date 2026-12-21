@@ -286,3 +286,170 @@ supports. All 24 timed processes completed, covering 660 measured configurations
 with the original result assertions. The differential model check, both Rust
 toolchains, fuzz campaigns, mutation sentinel, and engine coverage gate also
 passed; see [the alignment record](fuzzing.md#current-alignment-status).
+
+## Lean cost-model alignment comparison (`a65be53`)
+
+The runtime-type-indexed IBM cost summaries in `a65be53` materially increase
+transient request-time allocations relative to its parent. Timing runs observed
+substantial slowdowns, but the user confirmed that the computer was busy: latency
+ratios and scaling fits below are provisional observations, and a quiet-host rerun
+is needed for a reliable timing regression decision. This comparison fixes the
+benchmark lockfile without changing dependency versions, generated inputs,
+assertions, sampling, or the reusable-estimator timing boundary.
+
+### Reproduction and provenance
+
+- Before: `107bd8bc17eded3a24f58b7a9a62a4404b27942d`.
+- After: `a65be533f56adf1d983a0093b644c1c28c1187f2`.
+- Both source trees had clean engine source. Their only uncommitted change when
+  captured was the identical `benchmarks/Cargo.lock` correction of the local
+  `graphql-static-analysis` package from `0.2.1` to its existing version `0.2.2`.
+- Rust `1.97.1 (8bab26f4f 2026-07-14)`, Cargo
+  `1.97.1 (c980f4866 2026-06-30)`, LLVM 22.1.6; aarch64 Apple M1 Pro, 10 CPU
+  cores, 16 GiB memory; macOS 27.2.1 (26B131), on mains power.
+- Release artifacts were captured on 2026-12-21 UTC using
+  `cargo build --release --locked --offline`. Builds and allocation measurements
+  finished before the timing campaign. Parsing, validation, variable creation,
+  model/estimator construction, and result assertions remained outside timing.
+- Each completed axis ran in three fresh processes per variant, serially alternating before
+  and after. Each reported point is the median of the three process medians, with
+  the original two warm-ups, calibration to at least 100 ms, and five samples.
+- This host had background activity and substantial process-to-process variation.
+  Preserve the process ranges in `comparison.csv`; small changes do not establish
+  a regression or improvement. Fitted exponents describe this corpus and run,
+  rather than worst-case complexity.
+
+Frozen binaries and source snapshots, SHA-256 manifests, allocation CSVs, host/power
+details, and timing outputs are retained locally under
+`.scratch/lean-alignment-performance/`. Binary SHA-256 hashes:
+
+- Before: `93f14476c4acc8521e9685811a33b30cc32bc31240d185e001a513b8326df395`.
+- After: `14b468e657767978923bb2a8a13eee1b3122cae692153396e86315bcee2c095e`.
+
+After capturing each checkout with `artifacts.py`, reproduce the comparison with:
+
+```sh
+python3 benchmarks/compare.py \
+  --before .scratch/lean-alignment-performance/before \
+  --after .scratch/lean-alignment-performance/after \
+  --output-dir .scratch/lean-alignment-performance/comparison \
+  --axes cost-schema-size cost-query-size schema-size query-size pathological-booleans
+```
+
+### IBM cost timing observations and allocation increase
+
+Times below are microseconds per estimate; arrows show before → after. Both
+Boolean request variables are supplied as `true`. All observed type/field costs
+remain ExactCase `2/2` and Syntactic `2/3`.
+
+| Axis | Backend | Small endpoint (µs) | Large endpoint (µs) | Large ratio | Scaling `p` |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Schema, 1,024→10,240 objects | ExactCase | 34.22 → 60.05 | 286.40 → 743.74 | 2.60× | 0.924 → 1.142 |
+| Schema, 1,024→10,240 objects | Syntactic | 37.85 → 81.44 | 343.13 → 847.80 | 2.47× | 0.981 → 1.070 |
+| Query, 8→80 spreads | ExactCase | 33.72 → 55.47 | 293.77 → 1,055.51 | 3.59× | 0.918 → 1.324 |
+| Query, 8→80 spreads | Syntactic | 38.99 → 73.12 | 376.29 → 1,348.57 | 3.58× | 0.958 → 1.265 |
+
+The query-size endpoint's process ranges do not overlap in this campaign:
+ExactCase before-process medians span 262–533 µs and after medians span
+973–1,210 µs; Syntactic spans 335–628 µs before and 1,300–1,365 µs after.
+That is evidence of a possible slowdown, supported by increased allocations below,
+but concurrent host activity prevents treating these ratios as stable estimates.
+
+The separate release counting-allocator binary provides deterministic supporting
+evidence. These are cumulative bytes allocated during one estimate, including
+temporary allocations, rather than peak or retained memory:
+
+| Objects | Spreads | Backend | Allocated bytes, before → after | Allocation calls, before → after |
+| ---: | ---: | --- | ---: | ---: |
+| 1,024 | 8 | ExactCase | 45,044 → 100,524 | 216 → 258 |
+| 1,024 | 8 | Syntactic | 46,748 → 136,672 | 199 → 244 |
+| 10,240 | 8 | ExactCase | 264,532 → 894,812 | 228 → 288 |
+| 10,240 | 8 | Syntactic | 282,820 → 1,165,296 | 211 → 269 |
+| 1,024 | 80 | ExactCase | 314,292 → 3,273,184 | 1,842 → 2,294 |
+| 1,024 | 80 | Syntactic | 342,308 → 3,807,296 | 1,762 → 2,304 |
+
+All 40 allocation points retain zero net bytes after `estimate` returns; the
+`CostModel` and `CostEstimator` construction allocation rows are unchanged.
+The new cost implementation constructs a per-runtime-type `HashMap` for each field
+summary, clones/merges maps during `combine` and `join`, and evaluates child costs
+for each possible output runtime type. The increased work and allocation traffic
+are consistent with the observed slowdown. This comparison does not isolate
+the timing contribution of each operation. It leaves the corrected cost semantics
+and engine implementation unchanged.
+
+### Response-size primary campaign
+
+The main campaign completed all 30 processes and 864 measured configurations.
+All response-size assertions remained ExactCase `21`/`11` and Syntactic `41`/`21`
+for absent/supplied variables. The Boolean stress cases all returned `K + 1`.
+
+These are the primary campaign's observed process medians, in microseconds, rather
+than established performance changes. The response-size engine source did not
+change between these commits, and this run contains large, inconsistent timing
+shifts across configurations. In particular, the large-schema symbolic ExactCase
+candidate spans 413–2,165 µs between processes versus 357–412 µs before. This
+motivates the separate endpoint recheck below; the initial 84% median increase
+alone is insufficient to attribute a response-size regression to the commit.
+
+| Axis | Backend | Variables | Small endpoint (µs) | Large endpoint (µs) | Scaling `p` |
+| --- | --- | --- | ---: | ---: | ---: |
+| Schema, 1,024→10,240 objects | ExactCase | absent | 68.41 → 72.16 | 360.59 → 664.04 | 0.731 → 0.818 |
+| Schema, 1,024→10,240 objects | ExactCase | supplied | 18.56 → 20.01 | 107.43 → 119.45 | 0.751 → 0.723 |
+| Schema, 1,024→10,240 objects | Syntactic | absent | 35.19 → 41.20 | 238.41 → 215.62 | 0.797 → 0.668 |
+| Schema, 1,024→10,240 objects | Syntactic | supplied | 18.59 → 18.72 | 116.32 → 106.05 | 0.776 → 0.752 |
+| Query, 8→80 spreads | ExactCase | absent | 139.81 → 82.99 | 1,106.49 → 1,603.92 | 1.010 → 1.133 |
+| Query, 8→80 spreads | ExactCase | supplied | 30.97 → 28.29 | 268.71 → 267.68 | 0.927 → 0.949 |
+| Query, 8→80 spreads | Syntactic | absent | 47.26 → 51.12 | 516.59 → 680.16 | 0.970 → 1.121 |
+| Query, 8→80 spreads | Syntactic | supplied | 33.52 → 23.05 | 240.58 → 506.33 | 0.906 → 1.088 |
+
+The Boolean stress endpoint measurements have the same host-variation limitation:
+
+| Backend | Variables | `K = 1` (µs), before → after | `K = 6` (µs), before → after |
+| --- | --- | ---: | ---: |
+| ExactCase | absent | 15.50 → 10.57 | 362.98 → 398.67 |
+| ExactCase | supplied | 13.76 → 16.19 | 42.79 → 43.95 |
+| Syntactic | absent | 15.73 → 8.58 | 28.09 → 45.92 |
+| Syntactic | supplied | 12.66 → 9.76 | 37.27 → 42.92 |
+
+### Focused response-size endpoint recheck
+
+A further three alternating fresh-process pairs used the same frozen binaries and
+the unchanged `endpoints` command. All 72 configurations passed their result
+assertions. Outputs are under
+`.scratch/lean-alignment-performance/response-endpoints-check/`; reproduce with
+the comparison command above, a new output directory, and `--axes endpoints`.
+
+| Objects | Spreads | Backend | Variables | Before → after (µs) | After/before |
+| ---: | ---: | --- | --- | ---: | ---: |
+| 1,024 | 8 | ExactCase | absent | 199.34 → 129.43 | 0.649× |
+| 1,024 | 8 | ExactCase | supplied | 35.85 → 32.41 | 0.904× |
+| 1,024 | 8 | Syntactic | absent | 63.02 → 68.11 | 1.081× |
+| 1,024 | 8 | Syntactic | supplied | 38.63 → 39.96 | 1.034× |
+| 10,240 | 8 | ExactCase | absent | 1,248.56 → 668.91 | 0.536× |
+| 10,240 | 8 | ExactCase | supplied | 205.35 → 225.75 | 1.099× |
+| 10,240 | 8 | Syntactic | absent | 408.08 → 504.93 | 1.237× |
+| 10,240 | 8 | Syntactic | supplied | 245.56 → 259.31 | 1.056× |
+| 1,024 | 80 | ExactCase | absent | 1,507.85 → 1,438.91 | 0.954× |
+| 1,024 | 80 | ExactCase | supplied | 418.54 → 303.85 | 0.726× |
+| 1,024 | 80 | Syntactic | absent | 571.12 → 566.14 | 0.991× |
+| 1,024 | 80 | Syntactic | supplied | 400.17 → 259.88 | 0.649× |
+
+The initially flagged large-schema ExactCase slowdown did not repeat: its ratio
+changed from 1.84× to 0.54×. All twelve endpoint process ranges overlap between
+variants. These results support neither a repeatable response-size regression nor
+a speedup. Response-size and Boolean-stress timing conclusions remain inconclusive
+on this busy host; the tables and scaling fits are retained as observations.
+
+### Stopped follow-up and quiet-host rerun
+
+An additional `cost-endpoints` comparison was interrupted after the user confirmed
+that the computer was busy. Its partial files remain under
+`.scratch/lean-alignment-performance/cost-endpoints-check/` and are excluded from
+all tables and conclusions above. No timing processes were left running.
+
+The two frozen release snapshots remain available for a quiet-host rerun; no rebuild
+is needed. Use the five-axis comparison command above with a new output directory,
+such as `.scratch/lean-alignment-performance/quiet-comparison`. Keep the same
+toolchain/host, mains power, three alternating process pairs, inputs, and sampling.
+The lockfile fix and increased allocation counts are established; the timing
+regression decision remains pending that rerun.
