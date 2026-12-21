@@ -85,7 +85,7 @@ impl<'schema> CostEstimator<'schema> {
             .analysis_name("IBM cost")
             .variable_values(variable_values)
             .analyze(&analysis)?
-            .evaluate(&[]);
+            .evaluate(None, &operation.selection_set.ty);
         let root_cost = analysis.named_type_cost(&operation.selection_set.ty);
         Ok(Cost {
             type_cost: (root_cost + selection_cost.type_cost).max(0.0),
@@ -109,25 +109,35 @@ pub fn estimate(
     estimator.estimate(document, operation, variable_values)
 }
 
-#[derive(Clone, Debug)]
-struct SizedField {
-    field_name: Name,
+#[derive(Clone, Copy)]
+struct SizedFields<'a> {
+    field_names: &'a [Name],
     size: f64,
 }
 
-type EvaluateCost<'a> = dyn Fn(&[SizedField]) -> Cost + 'a;
+impl SizedFields<'_> {
+    fn size_for(self, field_name: &Name) -> Option<f64> {
+        self.field_names.contains(field_name).then_some(self.size)
+    }
+}
+
+type EvaluateCost<'a> = dyn Fn(Option<SizedFields<'_>>, &Name) -> Cost + 'a;
 
 #[derive(Clone)]
 enum CostSummary<'a> {
     Constant(Cost),
+    // Context-independent entries retain the runtime type instead of prematurely
+    // maximizing each sibling over a different possible object.
+    ByType(Rc<HashMap<Name, Cost>>),
     Dynamic(Rc<EvaluateCost<'a>>),
 }
 
 impl<'a> CostSummary<'a> {
-    fn evaluate(&self, sized_fields: &[SizedField]) -> Cost {
+    fn evaluate(&self, sized_fields: Option<SizedFields<'_>>, parent_type: &Name) -> Cost {
         match self {
             Self::Constant(cost) => *cost,
-            Self::Dynamic(evaluate) => evaluate(sized_fields),
+            Self::ByType(costs) => costs.get(parent_type).copied().unwrap_or(Cost::ZERO),
+            Self::Dynamic(evaluate) => evaluate(sized_fields, parent_type),
         }
     }
 }
@@ -148,22 +158,36 @@ impl<'analysis> Algebra for CostAlgebra<'analysis, '_> {
     }
 
     fn field(&self, group: &CollectedFieldGroup, child_summary: Self::Summary) -> Self::Summary {
-        let (empty_cost, depends_on_inherited_size) =
-            self.group_cost_with_dependency(group, &child_summary, &[]);
+        let mut empty_costs = HashMap::default();
+        let mut depends_on_inherited_size = false;
+        for parent_type in &group.possible_types {
+            let (cost, is_list) = self.field_use_cost(
+                parent_type,
+                group.representative_field(),
+                &child_summary,
+                None,
+            );
+            empty_costs.insert(parent_type.clone(), cost);
+            depends_on_inherited_size |= is_list;
+        }
         if !depends_on_inherited_size {
-            return CostSummary::Constant(empty_cost);
+            return CostSummary::ByType(Rc::new(empty_costs));
         }
 
-        let group = group.clone();
+        let field = group.representative_field().clone();
         let operation = self.operation;
         let variable_values = self.variable_values;
         let model = self.model;
         let default_list_size = self.default_list_size;
         let analyzer = self.analyzer;
-        CostSummary::Dynamic(Rc::new(move |sized_fields| {
-            if sized_fields.is_empty() {
+        CostSummary::Dynamic(Rc::new(move |sized_fields, parent_type| {
+            let Some(&empty_cost) = empty_costs.get(parent_type) else {
+                return Cost::ZERO;
+            };
+            let Some(inherited_size) = sized_fields.and_then(|sizes| sizes.size_for(&field.name))
+            else {
                 return empty_cost;
-            }
+            };
             let analysis = CostAlgebra {
                 analyzer,
                 operation,
@@ -171,7 +195,9 @@ impl<'analysis> Algebra for CostAlgebra<'analysis, '_> {
                 model,
                 default_list_size,
             };
-            analysis.group_cost(&group, &child_summary, sized_fields)
+            analysis
+                .field_use_cost(parent_type, &field, &child_summary, Some(inherited_size))
+                .0
         }))
     }
 
@@ -180,9 +206,21 @@ impl<'analysis> Algebra for CostAlgebra<'analysis, '_> {
             (CostSummary::Constant(left), CostSummary::Constant(right)) => {
                 CostSummary::Constant(left.add(right))
             }
-            (left, right) => CostSummary::Dynamic(Rc::new(move |sized_fields| {
-                left.evaluate(sized_fields)
-                    .add(right.evaluate(sized_fields))
+            (CostSummary::Constant(cost), right) if cost == Cost::ZERO => right,
+            (left, CostSummary::Constant(cost)) if cost == Cost::ZERO => left,
+            (CostSummary::ByType(left), CostSummary::ByType(mut right)) => {
+                let costs = Rc::make_mut(&mut right);
+                for (name, cost) in left.iter() {
+                    costs
+                        .entry(name.clone())
+                        .and_modify(|current| *current = cost.add(*current))
+                        .or_insert(*cost);
+                }
+                CostSummary::ByType(right)
+            }
+            (left, right) => CostSummary::Dynamic(Rc::new(move |sized_fields, parent_type| {
+                left.evaluate(sized_fields, parent_type)
+                    .add(right.evaluate(sized_fields, parent_type))
             })),
         }
     }
@@ -192,9 +230,23 @@ impl<'analysis> Algebra for CostAlgebra<'analysis, '_> {
             (CostSummary::Constant(left), CostSummary::Constant(right)) => {
                 CostSummary::Constant(left.max(right))
             }
-            (left, right) => CostSummary::Dynamic(Rc::new(move |sized_fields| {
-                left.evaluate(sized_fields)
-                    .max(right.evaluate(sized_fields))
+            (CostSummary::Constant(cost), right) if cost == Cost::ZERO => right,
+            (left, CostSummary::Constant(cost)) if cost == Cost::ZERO => left,
+            (CostSummary::ByType(left), CostSummary::ByType(mut right)) => {
+                // Both components of each stored cost are nonnegative. A missing
+                // value contributes zero, so only overlapping entries need max.
+                let costs = Rc::make_mut(&mut right);
+                for (name, cost) in left.iter() {
+                    costs
+                        .entry(name.clone())
+                        .and_modify(|current| *current = cost.max(*current))
+                        .or_insert(*cost);
+                }
+                CostSummary::ByType(right)
+            }
+            (left, right) => CostSummary::Dynamic(Rc::new(move |sized_fields, parent_type| {
+                left.evaluate(sized_fields, parent_type)
+                    .max(right.evaluate(sized_fields, parent_type))
             })),
         }
     }
@@ -205,87 +257,60 @@ impl<'analysis> Algebra for CostAlgebra<'analysis, '_> {
 }
 
 impl CostAlgebra<'_, '_> {
-    fn group_cost(
-        &self,
-        group: &CollectedFieldGroup,
-        child_summary: &CostSummary<'_>,
-        inherited_sized_fields: &[SizedField],
-    ) -> Cost {
-        self.group_cost_with_dependency(group, child_summary, inherited_sized_fields)
-            .0
-    }
-
-    fn group_cost_with_dependency(
-        &self,
-        group: &CollectedFieldGroup,
-        child_summary: &CostSummary<'_>,
-        inherited_sized_fields: &[SizedField],
-    ) -> (Cost, bool) {
-        let field = group.representative_field();
-        let mut cost = Cost::ZERO;
-        let mut depends_on_inherited_size = false;
-        for parent_type in &group.possible_types {
-            let (use_cost, is_list) =
-                self.field_use_cost(parent_type, field, child_summary, inherited_sized_fields);
-            cost = cost.max(use_cost);
-            depends_on_inherited_size |= is_list;
-        }
-        (cost, depends_on_inherited_size)
-    }
-
     fn field_use_cost(
         &self,
         parent_type: &Name,
         field: &apollo_compiler::executable::Field,
         child_summary: &CostSummary<'_>,
-        inherited_sized_fields: &[SizedField],
+        inherited_size: Option<f64>,
     ) -> (Cost, bool) {
         let Ok(definition) = self.analyzer.schema().type_field(parent_type, &field.name) else {
-            return (child_summary.evaluate(&[]), false);
+            return (Cost::ZERO, false);
         };
         let coordinate = (parent_type.clone(), field.name.clone());
         let list_size = self.model.list_sizes.get(&coordinate);
         let expected_size = list_size
             .and_then(|list_size| self.expected_list_size(list_size, definition, &field.arguments));
-        let child_sized_fields = list_size
-            .and_then(|list_size| {
-                expected_size.map(|size| {
-                    list_size
-                        .sized_fields
-                        .iter()
-                        .map(|field_name| SizedField {
-                            field_name: field_name.clone(),
-                            size,
-                        })
-                        .collect::<Vec<_>>()
-                })
-            })
-            .unwrap_or_default();
-        let child_cost = child_summary.evaluate(&child_sized_fields);
+        let child_sized_fields =
+            list_size
+                .zip(expected_size)
+                .map(|(list_size, size)| SizedFields {
+                    field_names: &list_size.sized_fields,
+                    size,
+                });
+        let output_type = definition.ty.inner_named_type();
+        let mut returned_cost = Cost {
+            type_cost: self.named_type_cost(output_type),
+            field_cost: 0.0,
+        };
+        for runtime_type in self.analyzer.runtime_types(output_type) {
+            let child_cost = child_summary.evaluate(child_sized_fields, runtime_type);
+            let weight = self
+                .model
+                .type_weights
+                .get(runtime_type)
+                .copied()
+                .unwrap_or(1.0);
+            returned_cost.type_cost = returned_cost.type_cost.max(weight + child_cost.type_cost);
+            returned_cost.field_cost = returned_cost.field_cost.max(child_cost.field_cost);
+        }
         let instance_count = if definition.ty.is_list() {
-            inherited_sized_fields
-                .iter()
-                .filter(|sized| sized.field_name == field.name)
-                .map(|sized| sized.size)
-                .reduce(f64::max)
-                .unwrap_or_else(|| {
-                    let sizes_self =
-                        list_size.is_none_or(|list_size| list_size.sized_fields.is_empty());
-                    sizes_self
-                        .then_some(expected_size)
-                        .flatten()
-                        .unwrap_or(self.default_list_size)
-                })
+            inherited_size.unwrap_or_else(|| {
+                let sizes_self =
+                    list_size.is_none_or(|list_size| list_size.sized_fields.is_empty());
+                sizes_self
+                    .then_some(expected_size)
+                    .flatten()
+                    .unwrap_or(self.default_list_size)
+            })
         } else {
             1.0
         };
-        let output_and_children =
-            self.named_type_cost(definition.ty.inner_named_type()) + child_cost.type_cost;
         (
             Cost {
-                type_cost: scale(instance_count, output_and_children),
+                type_cost: scale(instance_count, returned_cost.type_cost).max(0.0),
                 field_cost: self.field_call_cost(parent_type, field, definition)
-                    + scale(instance_count, child_cost.field_cost),
+                    + scale(instance_count, returned_cost.field_cost),
             },
             definition.ty.is_list(),
         )
@@ -590,7 +615,7 @@ fn default_type_weight(definition: &ExtendedType) -> f64 {
 }
 
 fn scale(count: f64, cost: f64) -> f64 {
-    if cost == 0.0 {
+    if count == 0.0 || cost == 0.0 {
         0.0
     } else {
         count * cost
@@ -792,6 +817,131 @@ mod tests {
                 field_cost: 1.0,
             }
         );
+    }
+
+    #[test]
+    fn abstract_siblings_accumulate_for_the_same_runtime_parent() {
+        let schema = r#"
+            type Query @cost(weight: "0") { node: Node }
+            interface Node { x: String, y: String }
+            type A implements Node {
+                x: String @cost(weight: "9")
+                y: String @cost(weight: "0")
+            }
+            type B implements Node {
+                x: String @cost(weight: "0")
+                y: String @cost(weight: "8")
+            }
+        "#;
+        for mode in [AnalysisMode::ExactCase, AnalysisMode::Syntactic] {
+            assert_eq!(
+                estimate_with_schema(schema, "{ node { x y } }", JsonMap::new(), mode),
+                Cost {
+                    type_cost: 1.0,
+                    field_cost: 10.0
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn zero_list_bound_suppresses_unbounded_descendants() {
+        let (schema, document) = parse(
+            r#"
+                type Query { items: [Item] @listSize(assumedSize: 0) }
+                type Item { children: [Leaf] }
+                type Leaf { child: Item }
+            "#,
+            "{ items { children { child { __typename } } } }",
+        );
+        let variables = JsonMap::new();
+        for mode in [AnalysisMode::ExactCase, AnalysisMode::Syntactic] {
+            let cost = CostEstimator::new(CostModel::from_schema(&schema).unwrap())
+                .mode(mode)
+                .estimate(
+                    &document,
+                    document.operations.get(None).unwrap(),
+                    valid(&variables),
+                )
+                .unwrap();
+            assert_eq!(
+                cost,
+                Cost {
+                    type_cost: 1.0,
+                    field_cost: 1.0
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn abstract_object_weight_and_covariant_children_keep_the_same_runtime_type() {
+        for (b_weight, expected) in [(1, 11.0), (-5, 10.0)] {
+            let schema = format!(
+                r#"
+                type Query @cost(weight: "0") {{ node: Node }}
+                interface Node {{ child: Value }}
+                interface Value {{ text: String }}
+                type A implements Node @cost(weight: "10") {{ child: Low }}
+                type B implements Node @cost(weight: "{b_weight}") {{ child: High }}
+                type Low implements Value @cost(weight: "0") {{ text: String }}
+                type High implements Value @cost(weight: "10") {{ text: String }}
+            "#
+            );
+            for mode in [AnalysisMode::ExactCase, AnalysisMode::Syntactic] {
+                assert_eq!(
+                    estimate_with_schema(
+                        &schema,
+                        "{ node { child { text } } }",
+                        JsonMap::new(),
+                        mode
+                    ),
+                    Cost {
+                        type_cost: expected,
+                        field_cost: 2.0
+                    },
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn runtime_type_entries_preserve_inherited_list_sizes_and_type_guards() {
+        let schema = r#"
+            type Query @cost(weight: "0") {
+                box: Box @listSize(assumedSize: 2, sizedFields: ["items"])
+            }
+            interface Box { items: [Node] }
+            interface Node { x: String, y: String }
+            type ABox implements Box @cost(weight: "0") {
+                items: [A] @listSize(assumedSize: 5)
+            }
+            type BBox implements Box @cost(weight: "0") {
+                items: [B] @listSize(assumedSize: 7)
+            }
+            type A implements Node {
+                x: String @cost(weight: "9")
+                y: String @cost(weight: "0")
+            }
+            type B implements Node @cost(weight: "3") {
+                x: String @cost(weight: "0")
+                y: String @cost(weight: "8")
+            }
+        "#;
+        for mode in [AnalysisMode::ExactCase, AnalysisMode::Syntactic] {
+            for query in [
+                "{ box { items { x y } } }",
+                "{ box { ... on ABox { items { x } } ... on BBox { items { y } } } }",
+            ] {
+                assert_eq!(
+                    estimate_with_schema(schema, query, JsonMap::new(), mode),
+                    Cost {
+                        type_cost: 6.0,
+                        field_cost: 20.0
+                    },
+                );
+            }
+        }
     }
 
     #[test]
@@ -1322,6 +1472,31 @@ mod tests {
                 .unwrap();
             assert_eq!(cost.type_cost, 5.0);
             assert_eq!(cost.field_cost, 2.0);
+        }
+    }
+
+    #[test]
+    fn inherited_sizes_target_schema_field_names_and_leave_other_lists_alone() {
+        let schema = r#"
+            type Query {
+                box: Box @listSize(assumedSize: 3, sizedFields: ["first", "second", "first"])
+            }
+            type Box {
+                first: [Item]
+                second: [Item]
+                other: [Item] @listSize(assumedSize: 2)
+            }
+            type Item { value: String @cost(weight: "2") }
+        "#;
+        let query = "{ box { primary: first { value } second { value } other { value } } }";
+        for mode in [AnalysisMode::ExactCase, AnalysisMode::Syntactic] {
+            assert_eq!(
+                estimate_with_schema(schema, query, JsonMap::new(), mode),
+                Cost {
+                    type_cost: 10.0,
+                    field_cost: 20.0
+                },
+            );
         }
     }
 

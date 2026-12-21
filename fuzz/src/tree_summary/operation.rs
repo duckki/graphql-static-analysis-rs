@@ -26,6 +26,89 @@ pub(super) const SCHEMA: &str = r#"
     type Query { animals: [Animal] }
 "#;
 
+// The cost lane varies concrete-object metadata independently of the traversal
+// observations. Family modulo four selects default, correlated, signed, or sized
+// profiles without changing the structural byte grammar or matrix sizes.
+pub(super) fn cost_schema(profile: u8) -> String {
+    // A separate weight scalar lets String itself carry a cost without creating
+    // a recursive directive-definition dependency through @cost's argument type.
+    let mut schema = String::from(
+        r#"
+        directive @tag(flag: Boolean) on FIELD | INLINE_FRAGMENT
+        scalar FuzzWeight
+        directive @cost(weight: FuzzWeight!) on OBJECT | SCALAR | FIELD_DEFINITION
+        directive @listSize(assumedSize: Int, sizedFields: [String!]) on FIELD_DEFINITION
+        interface Animal { name: String id: String friend: Animal friends: [Animal] }
+        interface I { name: String id: String friend: Animal friends: [Animal] }
+        interface J { name: String id: String friend: Animal friends: [Animal] }
+        interface K { name: String id: String friend: Animal friends: [Animal] }
+        "#,
+    );
+    if profile == 2 {
+        schema.push_str("extend scalar String @cost(weight: \"5\")\n");
+    }
+    for (index, name, interfaces) in [
+        (0, "Dog", "Animal & I & J & K"),
+        (1, "Cat", "Animal & I & K"),
+        (2, "Fox", "Animal & J"),
+    ] {
+        write!(schema, "type {name} implements {interfaces} ").unwrap();
+        let weights = match profile {
+            1 => Some([10, 1, 3]),
+            2 => Some([-7, -2, 4]),
+            3 => Some([3, 0, 2]),
+            _ => None,
+        };
+        if let Some(weights) = weights {
+            write!(schema, "@cost(weight: \"{}\") ", weights[index]).unwrap();
+        }
+        schema.push_str("{ ");
+        for (field, ty) in [
+            ("name", "String"),
+            ("id", "String"),
+            ("friend", "Animal"),
+            ("friends", "[Animal]"),
+        ] {
+            write!(schema, "{field}: {ty} ").unwrap();
+            let weight = match (profile, field) {
+                (1, "name") => Some([9, 0, 2][index]),
+                (1, "id") => Some([0, 8, 2][index]),
+                (3, "name") => Some([5, 0, 2][index]),
+                (3, "id") => Some([0, 4, 1][index]),
+                _ => None,
+            };
+            if let Some(weight) = weight {
+                write!(schema, "@cost(weight: \"{weight}\") ").unwrap();
+            }
+            if profile == 2 && field == "friends" {
+                write!(schema, "@listSize(assumedSize: {}) ", [1, 3, 0][index]).unwrap();
+            }
+            if profile == 3 && field == "friends" {
+                write!(schema, "@listSize(assumedSize: {}) ", [3, 1, 2][index]).unwrap();
+            }
+            if profile == 3 && field == "friend" {
+                write!(
+                    schema,
+                    "@listSize(assumedSize: {}, sizedFields: [\"friends\"]) ",
+                    [1, 2, 3][index]
+                )
+                .unwrap();
+            }
+        }
+        schema.push_str("}\n");
+    }
+    schema.push_str("type Query ");
+    if profile == 1 || profile == 3 {
+        schema.push_str("@cost(weight: \"0\") ");
+    }
+    schema.push_str("{ animals: [Animal] ");
+    if profile == 3 {
+        schema.push_str("@listSize(assumedSize: 2, sizedFields: [\"friends\"]) ");
+    }
+    schema.push('}');
+    schema
+}
+
 impl TreeSummaryInput {
     pub fn query(&self) -> String {
         self.query_with_fragments(false)

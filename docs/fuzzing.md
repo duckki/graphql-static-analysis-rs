@@ -40,8 +40,26 @@ accidentally agree:
 - `cases` compares the canonical multiset of exact-case sizes.
 - `trace` compares a canonical recursive trace of response groups, possible types,
   inherited Boolean conditions, retained fields, and children.
-- `cost` compares integral IBM type and field costs under the shared schema's default
-  cost model and generated list bound.
+- `cost` compares integral IBM type and field costs under four metadata profiles,
+  selected by the legacy family modulo four: default costs; opposing sibling field
+  costs and unequal object weights; signed object/scalar weights and per-runtime-type
+  list sizes; and inherited `sizedFields` with per-type sizes and field weights.
+  The global fallback is the generated list bound. The structural byte grammar and
+  deterministic matrix sizes are unchanged.
+
+The cost lane renders these profiles as SDL directives on the same field/type
+structure; the Lean adapter constructs the corresponding `CostModel` independently.
+The maximum/cases/trace and schedule observations retain the unannotated schema.
+The signed profile compares executable definitions in both modes; it does not assert
+Syntactic execution soundness for negative type weights.
+
+The Rust API consumes already-coerced request variables. The adapter therefore applies
+`Execution.applyVariableDefaults` before the generic supplied-variable traversal,
+including in the cost observation, instead of calling Lean's raw-request estimate
+wrappers. Those wrappers now reject missing or null non-null variables and return zero.
+The retained assume-valid missing/null/non-Boolean profiles intentionally exercise the
+Rust engine's defensive behavior after callers bypass coercion; they are not valid raw
+requests. Normal callers must continue to use Apollo Compiler's variable coercion.
 
 The Rust-only target evaluates both analysis modes and all four observations for every
 input. It additionally exercises named-fragment traversal, repeated-fragment
@@ -220,7 +238,49 @@ cargo fmt --manifest-path fuzz/Cargo.toml --check
 
 ## Current alignment status
 
-The current Rust engine was rechecked on 2026-09-14 against merged Lean `main` commit
+The current Rust implementation aligns with clean Lean `main` revision
+`8d7bb534fb66e9e56cce7d3ee0c84353b3c4a52a` (Lean 4.36.0):
+
+- IBM summaries retain each parent runtime type while adding siblings and joining
+  alternatives. Returned objects combine their own type weight with their own child
+  summary before taking a maximum; scalar/enum returns retain their declared weight.
+- Context-independent summaries cache a cost per parent type. Inherited list sizing
+  remains a separate argument, and empty/out-of-region entries are zero.
+- The cost-summary join reuses the right-hand runtime-type map with copy-on-write.
+  After this change, all 15,840 deterministic cases and all 22 retained differential
+  seeds agreed with the pinned oracle.
+- Sibling addition reuses the right-hand map with copy-on-write, and inherited
+  list sizing borrows the field names that share a resolved size. With both
+  changes, all 15,840 deterministic cases and 22 retained seeds agreed with the
+  pinned oracle.
+- The generic traversal schedules and response-size calculation are unchanged. Lean's
+  new `object` hook belongs to soundness replay, not executable traversal.
+- The oracle revision sidecar is pinned to this checkout. Its native build includes
+  StaticCost's new QueryInclusion dependency and its transitive native objects.
+- All 15,840 deterministic profiles, another 5,000 generated profiles (seed `20260914`),
+  and all 2,979 ExactCase schedules agree. The four metadata profiles above strengthen
+  the cost observation without changing the decoder or matrix sizes.
+- Both 60-second campaigns finished without failures: 23,060 differential executions
+  and 1,975 Rust-only executions (each seed `60914`, maximum input length 64).
+- Four new decision-path seeds in each lane cover correlated runtime siblings in both
+  modes, signed list costs, and inherited runtime sizes. The previous cost seed's bytes
+  remain as `static_cost_runtime_metadata`; `static_cost_default_model` now explicitly
+  selects the default profile. Both minimized ExactCase regression inputs are retained.
+- All 80 library tests, the public API test, both fuzz-package tests, both packages'
+  strict Clippy checks, and the end-to-end mutation sentinel pass. New regressions cover
+  differing parent costs, covariant children, signed weights, inherited sizes, and a
+  zero outer list bound over unbounded descendants.
+- The unchanged 4,748-input coverage replay passes the 90% engine gate: 91.41% regions,
+  96.22% functions, and 93.57% lines. This gate measures `src/engine`, not the cost
+  algebra; cost alignment is checked by the expanded differential profiles and the
+  estimator regressions.
+
+These are bounded executable comparisons, not a proof of Rust equivalence. Campaign
+logs and generated corpora are under `fuzz/target/model-update-*`.
+
+### Previous alignment and historical measurements
+
+The preceding Rust engine was rechecked on 2026-09-14 against merged Lean `main` commit
 `41f1c4a240c30419c4ba0ffcdfeae612ee4d5810`
 (`Optimize exact cases (#8)`):
 
