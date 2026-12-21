@@ -246,6 +246,13 @@ The current Rust implementation aligns with clean Lean `main` revision
   summary before taking a maximum; scalar/enum returns retain their declared weight.
 - Context-independent summaries cache a cost per parent type. Inherited list sizing
   remains a separate argument, and empty/out-of-region entries are zero.
+- The cost-summary join reuses the right-hand runtime-type map with copy-on-write.
+  After this change, all 15,840 deterministic cases and all 22 retained differential
+  seeds agreed with the pinned oracle.
+- Sibling addition reuses the right-hand map with copy-on-write, and inherited
+  list sizing borrows the field names that share a resolved size. With both
+  changes, all 15,840 deterministic cases and 22 retained seeds agreed with the
+  pinned oracle.
 - The generic traversal schedules and response-size calculation are unchanged. Lean's
   new `object` hook belongs to soundness replay, not executable traversal.
 - The oracle revision sidecar is pinned to this checkout. Its native build includes
