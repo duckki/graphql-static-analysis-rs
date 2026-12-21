@@ -269,7 +269,7 @@ complementary and independent Boolean variables, and nested selection sets.
 
 A custom Rust analysis can be used without Lean. For stronger assurance, model the
 same summary domain and transfer operations in the
-[GraphQL.lean TreeSummary framework](https://github.com/duckki/GraphQL.lean/tree/41f1c4a240c30419c4ba0ffcdfeae612ee4d5810/GraphQL/Theories/TreeSummary):
+[GraphQL.lean TreeSummary framework](https://github.com/duckki/GraphQL.lean/tree/8d7bb534fb66e9e56cce7d3ee0c84353b3c4a52a/GraphQL/Theories/TreeSummary):
 
 1. Define a TreeSummary `Algebra` corresponding to the Rust `empty`, `field`,
    `combine`, and `join` operations.
@@ -284,13 +284,18 @@ same summary domain and transfer operations in the
 5. Add an executable observation for the Lean analysis and compare it with Rust using
    deterministic cases and differential fuzzing.
 
-The most relevant model files at the pinned merged revision `41f1c4a` are
-[`Core.lean`](https://github.com/duckki/GraphQL.lean/blob/41f1c4a240c30419c4ba0ffcdfeae612ee4d5810/GraphQL/Theories/TreeSummary/Core.lean),
-[`Soundness.lean`](https://github.com/duckki/GraphQL.lean/blob/41f1c4a240c30419c4ba0ffcdfeae612ee4d5810/GraphQL/Theories/TreeSummary/Soundness.lean),
-[`ExactCases.lean`](https://github.com/duckki/GraphQL.lean/blob/41f1c4a240c30419c4ba0ffcdfeae612ee4d5810/GraphQL/Theories/TreeSummary/ExactCases.lean),
-[`ExactCasesOptimality.lean`](https://github.com/duckki/GraphQL.lean/blob/41f1c4a240c30419c4ba0ffcdfeae612ee4d5810/GraphQL/Theories/TreeSummary/ExactCasesOptimality.lean),
+Lean also supplies an `object` hook for soundness replay of returned objects. The
+traversal does not call it, and its default is the identity. Algebras with summaries
+indexed by runtime type, such as StaticCost, use it with the corresponding
+`object_sound` obligation to select one returned object's entry.
+
+The most relevant model files at the pinned merged revision `8d7bb534` are
+[`Core.lean`](https://github.com/duckki/GraphQL.lean/blob/8d7bb534fb66e9e56cce7d3ee0c84353b3c4a52a/GraphQL/Theories/TreeSummary/Core.lean),
+[`Soundness.lean`](https://github.com/duckki/GraphQL.lean/blob/8d7bb534fb66e9e56cce7d3ee0c84353b3c4a52a/GraphQL/Theories/TreeSummary/Soundness.lean),
+[`ExactCases.lean`](https://github.com/duckki/GraphQL.lean/blob/8d7bb534fb66e9e56cce7d3ee0c84353b3c4a52a/GraphQL/Theories/TreeSummary/ExactCases.lean),
+[`ExactCasesOptimality.lean`](https://github.com/duckki/GraphQL.lean/blob/8d7bb534fb66e9e56cce7d3ee0c84353b3c4a52a/GraphQL/Theories/TreeSummary/ExactCasesOptimality.lean),
 and
-[`Syntactic.lean`](https://github.com/duckki/GraphQL.lean/blob/41f1c4a240c30419c4ba0ffcdfeae612ee4d5810/GraphQL/Theories/TreeSummary/Syntactic.lean).
+[`Syntactic.lean`](https://github.com/duckki/GraphQL.lean/blob/8d7bb534fb66e9e56cce7d3ee0c84353b3c4a52a/GraphQL/Theories/TreeSummary/Syntactic.lean).
 
 See [TreeSummary differential fuzzing](https://github.com/duckki/graphql-static-analysis-rs/blob/main/docs/fuzzing.md)
 for the Rust/Lean oracle protocol,
