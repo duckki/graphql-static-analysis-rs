@@ -369,7 +369,10 @@ def scheduleAlgebra : Algebra :=
 
 def analyze (algebra : Algebra) (profile : Profile) : algebra.Summary :=
   let operation := operation profile
-  let values := variableValues profile.variableCase
+  -- The Rust engine consumes an already-coerced map. These profiles also retain
+  -- deliberate assume-valid missing/null/non-Boolean cases, so materialize defaults
+  -- without routing them through the raw-request rejection wrapper.
+  let values := Execution.applyVariableDefaults operation (variableValues profile.variableCase)
   match profile.mode, profile.variableCase with
   | 0, 0 => ExactCases.summarizeOperation algebra schema operation
   | 0, _ =>
@@ -381,16 +384,78 @@ def analyze (algebra : Algebra) (profile : Profile) : algebra.Summary :=
 def formatTraceCase (traceCase : List String) : String :=
   if traceCase.isEmpty then "_" else String.intercalate "&" traceCase
 
+def costTypeWeight (profile : Nat) (name : Name) : Option Int :=
+  match profile, name with
+  | 1, "Query" | 3, "Query" => some 0
+  | 1, "Dog" => some 10
+  | 1, "Cat" => some 1
+  | 1, "Fox" => some 3
+  | 2, "Dog" => some (-7)
+  | 2, "Cat" => some (-2)
+  | 2, "Fox" => some 4
+  | 2, "String" => some 5
+  | 3, "Dog" => some 3
+  | 3, "Cat" => some 0
+  | 3, "Fox" => some 2
+  | _, _ => none
+
+def costFieldWeight (profile : Nat) (parent field : Name) : Option Int :=
+  match profile, parent, field with
+  | 1, "Dog", "name" => some 9
+  | 1, "Cat", "name" => some 0
+  | 1, "Fox", "name" => some 2
+  | 1, "Dog", "id" => some 0
+  | 1, "Cat", "id" => some 8
+  | 1, "Fox", "id" => some 2
+  | 3, "Dog", "name" => some 5
+  | 3, "Cat", "name" => some 0
+  | 3, "Fox", "name" => some 2
+  | 3, "Dog", "id" => some 0
+  | 3, "Cat", "id" => some 4
+  | 3, "Fox", "id" => some 1
+  | _, _, _ => none
+
+def costListSize (profile : Nat) (parent field : Name)
+    : Option TreeSummary.StaticCost.ListSize :=
+  match profile, parent, field with
+  | 2, "Dog", "friends" => some { assumedSize := some 1 }
+  | 2, "Cat", "friends" => some { assumedSize := some 3 }
+  | 2, "Fox", "friends" => some { assumedSize := some 0 }
+  | 3, "Dog", "friends" => some { assumedSize := some 3 }
+  | 3, "Cat", "friends" => some { assumedSize := some 1 }
+  | 3, "Fox", "friends" => some { assumedSize := some 2 }
+  | 3, "Query", "animals" => some { assumedSize := some 2, sizedFields := ["friends"] }
+  | 3, "Dog", "friend" => some { assumedSize := some 1, sizedFields := ["friends"] }
+  | 3, "Cat", "friend" => some { assumedSize := some 2, sizedFields := ["friends"] }
+  | 3, "Fox", "friend" => some { assumedSize := some 3, sizedFields := ["friends"] }
+  | _, _, _ => none
+
 def staticCost (profile : Profile) : TreeSummary.StaticCost.Cost :=
+  let costProfile := profile.family % 4
   let model : TreeSummary.StaticCost.CostModel :=
-    { defaultListSize := profile.listSize }
+    {
+      defaultListSize := profile.listSize
+      cost := fun
+        | .typeDefinition name => costTypeWeight costProfile name
+        | .fieldDefinition coordinate =>
+            costFieldWeight costProfile coordinate.parentType coordinate.fieldName
+        | _ => none
+      listSize := fun coordinate =>
+        costListSize costProfile coordinate.parentType coordinate.fieldName
+    }
   let query := operation profile
-  let values := variableValues profile.variableCase
-  match profile.mode with
-  | 0 => TreeSummary.StaticCost.ExactCases.estimateOperationWithVariables
-      schema model values query
-  | _ => TreeSummary.StaticCost.Syntactic.estimateOperationWithVariables
-      schema model values query
+  let values := Execution.applyVariableDefaults query (variableValues profile.variableCase)
+  let summary := match profile.mode with
+    | 0 => ExactCases.summarizeOperationWithVariables
+        (TreeSummary.StaticCost.algebra schema model) schema values query
+    | _ => Syntactic.summarizeOperationWithVariables
+        (TreeSummary.StaticCost.algebra schema model) schema values query
+  let cost := summary [] schema.queryType
+  {
+    typeCost := max 0 (TreeSummary.StaticCost.namedTypeCost schema model schema.queryType
+      + Int.ofNat cost.typeCost)
+    fieldCost := cost.fieldCost
+  }
 
 def result (profile : Profile) : String :=
   match profile.observation with

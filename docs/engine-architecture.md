@@ -23,7 +23,7 @@ src/engine/
 
 ## Correspondence with Lean
 
-The reference is merged Lean revision `41f1c4a240c30419c4ba0ffcdfeae612ee4d5810`, in
+The reference is merged Lean revision `8d7bb534fb66e9e56cce7d3ee0c84353b3c4a52a`, in
 `GraphQL/Theories/TreeSummary/Core.lean` and `ExactCases.lean`.
 
 | Rust module | Lean definitions / responsibility |
@@ -48,13 +48,29 @@ evaluators. Output discovery retains the existing loop over every runtime parent
 field occurrence, followed by ordered deduplication. It is a mechanical extraction;
 representative-only lookup and caching belong to a separate performance change.
 
+The IBM cost algebra in `src/analyses/cost/estimator.rs` follows the current
+`StaticCost.Summary`: each summary is indexed by inherited direct-child sizing
+metadata and parent runtime type. Context-independent costs are cached per type;
+list-sensitive summaries retain a sizing function. Both `combine` and `join` act
+pointwise. A field transfer combines each possible returned object's weight with
+that object's child entry, then takes componentwise maxima and applies the list
+cardinality. A group contributes zero outside its possible parent types.
+
+Lean's `Algebra.object` hook closes concrete response objects during soundness
+replay; the executable traversals never call it, so it does not add a Rust traversal
+callback. Rust continues to require already-coerced request variables. The Lean
+oracle materializes operation defaults before calling the generic supplied-variable
+entry points, whose inputs are now already coerced as well.
+
 ## Checks and measurement tools
 
 Run the ordinary Rust test/Clippy/format checks, then both the standard differential
 profile and the order-sensitive schedule audit from the [fuzzing guide](fuzzing.md).
-The original four canonical observations, `TS2S` scheduling observation, decoder,
-pinned oracle revision, and both retained corpora are preserved. The coverage script
-discovers implementation modules recursively so the split remains inside its gate.
+The four observation names, `TS2S` scheduling observation, structural decoder, and
+deterministic matrix sizes remain stable. The cost observation includes four metadata
+profiles, and the fuzzing guide records the current oracle pin and retained seeds.
+The coverage script discovers implementation modules recursively so the split remains
+inside its gate.
 
 The [benchmark tools](../benchmarks/README.md#captured-beforeafter-comparisons) provide
 release snapshot capture, alternating comparisons, and macOS estimate-stack sampling.
