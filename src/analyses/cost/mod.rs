@@ -3,6 +3,11 @@
 //! The estimator reports type cost and field cost independently. A missing list-size
 //! bound is infinite by default, as required for a conservative static estimate. Use
 //! [`CostEstimator::default_list_size`] to choose a finite deployment fallback.
+//!
+//! Summaries retain the parent runtime type until sibling costs have been combined.
+//! ExactCase supports signed type weights. The Lean execution-soundness contract for
+//! Syntactic additionally requires nonnegative type weights; argument and input-field
+//! weights may still be negative in either mode.
 
 use crate::AnalysisError;
 

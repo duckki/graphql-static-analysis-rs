@@ -1,8 +1,8 @@
 //! Rust TreeSummary execution and canonical observation algebras.
 
 use super::input::OBSERVATION_COUNT;
-use super::operation::variable_values;
 use super::operation::SCHEMA;
+use super::operation::{cost_schema, variable_values};
 use super::TreeSummaryInput;
 use apollo_compiler::response::JsonMap;
 use apollo_compiler::validation::Valid;
@@ -99,7 +99,7 @@ impl TreeSummaryInput {
     }
 
     fn rust_cost_for(&self, mode: AnalysisMode, named_fragments: bool) -> (f64, f64) {
-        let schema = Schema::parse_and_validate(SCHEMA, "schema.graphql")
+        let schema = Schema::parse_and_validate(cost_schema(self.family % 4), "schema.graphql")
             .expect("shared fuzz schema is valid");
         let query = self.query_with_fragments(named_fragments);
         let document = ExecutableDocument::parse_and_validate(&schema, &query, "case.graphql")

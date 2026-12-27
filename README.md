@@ -93,6 +93,10 @@ println!("field cost: {}", cost.field_cost);
 Without `default_list_size`, a list lacking an applicable `@listSize` bound has
 infinite cost, which is the conservative IBM behavior.
 
+Costs accumulate separately for each possible runtime object type. Sibling fields
+therefore use one consistent parent type, and an abstract return combines each
+object's type weight with that same object's child costs before taking the maximum.
+
 ### Maximum response size
 
 ```rust,ignore
@@ -147,7 +151,7 @@ let estimator = CostEstimator::new(cost_model).mode(AnalysisMode::Syntactic);
 ## Lean formalization and Rust confidence
 
 The engine is implemented from the TreeSummary formal model in
-[GraphQL.lean at revision `41f1c4a`](https://github.com/duckki/GraphQL.lean/tree/41f1c4a240c30419c4ba0ffcdfeae612ee4d5810).
+[GraphQL.lean at revision `8d7bb534`](https://github.com/duckki/GraphQL.lean/tree/8d7bb534fb66e9e56cce7d3ee0c84353b3c4a52a).
 The Lean development connects
 local algebra obligations to execution-level soundness. For the Lean model's
 `ExactCases` analysis, optional best-transfer contracts additionally prove that an
