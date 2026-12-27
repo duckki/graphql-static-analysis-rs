@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.3](https://github.com/duckki/graphql-static-analysis-rs/compare/v0.2.2...v0.2.3) - 2026-12-27
+
+### Other
+
+- Preserve runtime-type correlations in IBM cost analysis ([#9](https://github.com/duckki/graphql-static-analysis-rs/pull/9))
+- Reuse repeated selection-set summaries within an analysis ([#8](https://github.com/duckki/graphql-static-analysis-rs/pull/8))
+
 ## [0.2.2](https://github.com/duckki/graphql-static-analysis-rs/compare/v0.2.1...v0.2.2) - 2026-09-15
 
 ### Other
